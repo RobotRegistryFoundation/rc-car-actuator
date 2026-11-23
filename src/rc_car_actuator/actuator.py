@@ -73,7 +73,7 @@ __all__ = ["MAX_LEASE_S", "RCCarActuator", "IMPLEMENTED_CAPABILITIES",
 
 #: ROBOT.md capability names this driver actually implements.
 IMPLEMENTED_CAPABILITIES: frozenset[str] = frozenset({
-    "drive.set", "drive.stop", "status.report",
+    "drive.set", "drive.strafe", "drive.stop", "status.report",
     "drive.envelope.open", "drive.envelope.revoke",
     # `estop`/`clear_estop` were written and tested here and named in no
     # capability list, no tier table and no dispatch branch, so nothing could
@@ -106,7 +106,7 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
 #: Tools that command physical motion, and tools that stop it. Declared rather
 #: than inferred from the name, so the gateway can check at startup that an
 #: allowlist carrying motion also carries a stop (``allowlist_has_no_stop``).
-MOTION_CAPABILITIES: frozenset[str] = frozenset({"drive.set"})
+MOTION_CAPABILITIES: frozenset[str] = frozenset({"drive.set", "drive.strafe"})
 STOP_CAPABILITIES: frozenset[str] = frozenset({"drive.stop", "drive.estop"})
 
 #: Minimum caller tiers per tool, enforced here as defence in depth. The
@@ -119,6 +119,7 @@ STOP_CAPABILITIES: frozenset[str] = frozenset({"drive.stop", "drive.estop"})
 #: refusing to stop a moving vehicle is the safer choice.
 REQUIRED_TIERS: dict[str, frozenset[str]] = {
     "drive.set": frozenset({"actuate", "commission"}),
+    "drive.strafe": frozenset({"actuate", "commission"}),
     "drive.stop": frozenset({"read", "actuate", "commission"}),
     "status.report": frozenset({"read", "actuate", "commission"}),
     # Opening an envelope is the approval itself — it is what grants a budget of
@@ -144,7 +145,7 @@ class RCCarActuator:
     description = "Wire-controlled RC car drive actuator with a heartbeat deadman."
     config_schema: dict = {}
 
-    capabilities = ("drive.set", "drive.stop", "status.report",
+    capabilities = ("drive.set", "drive.strafe", "drive.stop", "status.report",
                     "drive.envelope.open", "drive.envelope.revoke",
                     "drive.estop", "drive.estop.clear")
 
@@ -377,6 +378,94 @@ class RCCarActuator:
             "motion_remaining_s": round(envelope.remaining_s, 3),
         }
 
+    def drive_strafe(self, vx: float = 0.0, vy: float = 0.0, vz: float = 0.0,
+                     duration_s: float | None = None) -> dict:
+        """Command 3-DoF holonomic Mecanum motion (vx forward, vy strafe, vz yaw).
+
+        Enforces the exact same deadman lease and envelope motion budget as
+        `drive_set`. If the underlying hardware supports `set_holonomic(vx, vy, vz)`
+        (such as `Cytron2350MecanumDrive`), it drives all four wheels; otherwise it
+        falls back to `set_drive(vx, vz)` with `strafe_supported: False`.
+        """
+        if self._estopped:
+            raise RuntimeError("e-stop is engaged; clear it before commanding motion")
+
+        requested_lease = None if duration_s is None else float(duration_s)
+        lease = self._deadman.clamp_lease(duration_s)
+        lease_cut_by = None
+        if requested_lease is not None and lease < requested_lease:
+            lease_cut_by = "ceiling"
+        if lease <= 0:
+            self.drive_stop()
+            return {"vx": 0.0, "vy": 0.0, "vz": 0.0, "lease_s": 0.0,
+                    "note": "zero duration treated as stop"}
+
+        envelope = self._envelope
+        if envelope is None:
+            raise EnvelopeError(
+                "no drive approval is open — approve a drive budget before moving")
+        unusable = envelope.reason_unusable()
+        if unusable is not None:
+            self.drive_stop()
+            raise EnvelopeError(unusable)
+
+        if envelope.remaining_s < lease:
+            lease = envelope.remaining_s
+            lease_cut_by = "budget"
+
+        applied_vx = envelope.cap_throttle(clamp(vx, self._max_throttle))
+        applied_vy = envelope.cap_throttle(clamp(vy, self._max_throttle))
+        applied_vz = clamp(vz)
+
+        set_holo = getattr(self._hw, "set_holonomic", None)
+        with _DRIVE_LOCK:
+            if callable(set_holo):
+                set_holo(applied_vx, applied_vy, applied_vz)
+                strafe_supported = True
+            else:
+                self._hw.set_drive(applied_vx, applied_vz)
+                strafe_supported = False
+            self._last_command = (max(abs(applied_vx), abs(applied_vy)), applied_vz)
+            self._commands += 1
+
+        if applied_vx != 0.0 or applied_vy != 0.0 or applied_vz != 0.0:
+            envelope.begin_motion()
+        else:
+            envelope.end_motion()
+
+        granted = self._deadman.feed(for_s=lease)
+        stops_at = self._deadman.expires_at_monotonic
+        if stops_at is None:
+            granted = 0.0
+            lease_cut_by = "stopped"
+
+        if self._estopped:
+            self.drive_stop()
+            raise RuntimeError("e-stop engaged while the command was being applied")
+        withdrawn = envelope.reason_unusable()
+        if withdrawn is not None or self._envelope is not envelope:
+            self.drive_stop()
+            raise EnvelopeError(
+                withdrawn or "the drive approval was replaced while the command was being applied")
+
+        from .cytron2350 import mix_mecanum
+        wheels = getattr(self._hw, "last_wheels", None) or mix_mecanum(applied_vx, applied_vy, applied_vz)
+        return {
+            "vx": applied_vx,
+            "vy": applied_vy,
+            "vz": applied_vz,
+            "wheels_fl_fr_rl_rr": list(wheels),
+            "strafe_supported": strafe_supported,
+            "lease_s": granted,
+            "requested_lease_s": requested_lease,
+            "lease_cut_by": lease_cut_by,
+            "blocking": False,
+            "stops_at_monotonic": stops_at,
+            "stop_detect_within_s": self._deadman.tick_s,
+            "envelope_id": envelope.id,
+            "motion_remaining_s": round(envelope.remaining_s, 3),
+        }
+
     def drive_stop(self) -> dict:
         """Stop now. Always permitted, always safe to call."""
         self._deadman.expire_now()
@@ -473,8 +562,12 @@ class RCCarActuator:
             "battery": self._battery.read() if self._battery else None,
             # The honest caveat, carried in telemetry so it reaches anyone
             # reading state rather than only anyone reading the source.
-            "stop_layers": ["software deadman (this process)"],
-            "firmware_lease": False,
+            "stop_layers": (
+                ["firmware deadman (RP2350)", "software deadman (this process)"]
+                if getattr(self._hw, "firmware_lease", False)
+                else ["software deadman (this process)"]
+            ),
+            "firmware_lease": bool(getattr(self._hw, "firmware_lease", False)),
             "envelope": self._envelope.describe() if self._envelope else None,
             "may_move": (self._envelope is not None
                          and not self._envelope.expired
@@ -527,6 +620,13 @@ class RCCarActuator:
                 telemetry = self.drive_set(
                     throttle=tool_args.get("throttle", 0.0),
                     steering=tool_args.get("steering", 0.0),
+                    duration_s=tool_args.get("duration_s"),
+                )
+            elif tool_name == "drive.strafe":
+                telemetry = self.drive_strafe(
+                    vx=tool_args.get("vx", tool_args.get("throttle", 0.0)),
+                    vy=tool_args.get("vy", tool_args.get("strafe", 0.0)),
+                    vz=tool_args.get("vz", tool_args.get("steering", 0.0)),
                     duration_s=tool_args.get("duration_s"),
                 )
             elif tool_name == "drive.stop":

@@ -175,6 +175,44 @@ def _pca9685_tank(env):  # noqa: ANN001, ANN202
     return DifferentialMixer(_pca9685_from_env(env))
 
 
+@register_drive("cytron2350-mecanum")
+def _cytron2350_mecanum(env):  # noqa: ANN001, ANN202
+    """4-wheel Mecanum chassis on a Cytron Motion 2350 Pro over USB CDC serial."""
+    from .cytron2350 import Cytron2350MecanumDrive, MecanumConfig
+
+    cfg = MecanumConfig(
+        invert_fl=_bool(env, "OPENCASTOR_DRIVE_INVERT_FL"),
+        invert_fr=_bool(env, "OPENCASTOR_DRIVE_INVERT_FR"),
+        invert_rl=_bool(env, "OPENCASTOR_DRIVE_INVERT_RL"),
+        invert_rr=_bool(env, "OPENCASTOR_DRIVE_INVERT_RR"),
+        firmware_lease_ms=_int(env, "OPENCASTOR_DRIVE_FIRMWARE_LEASE_MS", 600),
+    )
+    port_name = env.get("OPENCASTOR_DRIVE_SERIAL_PORT") or "/dev/ttyACM1"
+    baud = _int(env, "OPENCASTOR_DRIVE_BAUD", 115200)
+
+    try:
+        import serial
+    except ImportError as exc:
+        raise DriveConfigError(
+            "OPENCASTOR_DRIVE=cytron2350-mecanum needs pyserial. "
+            "Refusing to fall back to simulation."
+        ) from exc
+
+    try:
+        port = serial.Serial(port_name, baud, timeout=0.1)
+    except Exception as exc:
+        raise DriveConfigError(
+            f"cannot open Cytron Motion 2350 Pro on {port_name} ({exc}). "
+            f"Check USB-C connection and power switch."
+        ) from exc
+
+    logger.warning(
+        "REAL DRIVE HARDWARE: Cytron Motion 2350 Pro Mecanum on %s @ %d baud (firmware lease %d ms).",
+        port_name, baud, cfg.firmware_lease_ms,
+    )
+    return Cytron2350MecanumDrive(port, config=cfg)
+
+
 def install_shutdown_neutral(drive: DriveHardware) -> DriveHardware:
     """Write neutral when this process goes down.
 
