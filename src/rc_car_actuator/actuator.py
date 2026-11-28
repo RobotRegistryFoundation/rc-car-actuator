@@ -191,6 +191,12 @@ class RCCarActuator:
         self._last_command: tuple[float, float] = (0.0, 0.0)
         self._commands = 0
         self._estopped = False
+        #: Monotonic counter bumped on every explicit stop / e-stop / revoke.
+        #: Lets `drive_set` detect a concurrent stop that interrupted a slow
+        #: hardware write (e.g. PCA9685 re-arm hold or reverse handshake) so it
+        #: never re-arms the deadman or emits a false motion receipt.
+        self._stop_epoch = 0
+        self._stop_epoch_lock = threading.Lock()
         #: The current approval. None means the car has no authority to move at
         #: all — the default, and the state it returns to when a budget runs out.
         self._envelope: DriveEnvelope | None = None
@@ -296,10 +302,51 @@ class RCCarActuator:
         applied_throttle = envelope.cap_throttle(applied_throttle)
         applied_steering = clamp(steering)
 
+        with self._stop_epoch_lock:
+            epoch_before = self._stop_epoch
+
         with _DRIVE_LOCK:
-            self._hw.set_drive(applied_throttle, applied_steering)
-            self._last_command = (applied_throttle, applied_steering)
-            self._commands += 1
+            applied = self._hw.set_drive(applied_throttle, applied_steering)
+            with self._stop_epoch_lock:
+                interrupted_by_stop = (applied is False) or (self._stop_epoch != epoch_before)
+            if interrupted_by_stop:
+                self._last_command = (0.0, 0.0)
+            else:
+                self._last_command = (applied_throttle, applied_steering)
+                self._commands += 1
+
+        # Re-check hard permission withdrawals first (e-stop / revoke).
+        if self._estopped:
+            self.drive_stop()
+            raise RuntimeError("e-stop engaged while the command was being applied")
+        withdrawn = envelope.reason_unusable()
+        if withdrawn is not None or self._envelope is not envelope:
+            self.drive_stop()
+            raise EnvelopeError(
+                withdrawn or "the drive approval was replaced while the command was "
+                             "being applied")
+
+        # A plain `drive.stop` arrived while the hardware layer was waiting out
+        # an ESC arming hold or reverse handshake: the wheels stayed neutral.
+        # Do NOT bill the envelope, do NOT re-arm the deadman, and emit an
+        # honest stopped receipt rather than claiming motion.
+        if interrupted_by_stop:
+            self._deadman.expire_now()
+            return {
+                "throttle": 0.0,
+                "steering": 0.0,
+                "requested_throttle": float(throttle),
+                "throttle_capped": abs(clamp(throttle)) > self._max_throttle,
+                "lease_s": 0.0,
+                "requested_lease_s": requested_lease,
+                "lease_cut_by": "stopped",
+                "aborted_by_stop": True,
+                "blocking": False,
+                "stops_at_monotonic": None,
+                "stop_detect_within_s": self._deadman.tick_s,
+                "envelope_id": envelope.id,
+                "motion_remaining_s": round(envelope.remaining_s, 3),
+            }
 
         # Billing starts only once the wheels are actually commanded to turn,
         # and only for real motion — a steering-only command with zero throttle
@@ -311,33 +358,14 @@ class RCCarActuator:
 
         # Fed AFTER the write succeeds. Feeding first would keep the car alive
         # on the strength of a command that then failed to reach the hardware.
-        #
-        # `granted` is what the deadman will actually enforce, and it — not
-        # `duration_s`, and not `lease` — is what the receipt below reports. The
-        # two used to differ by 5x: receipts said 2.0 s while a fixed 0.4 s
-        # timeout stopped the car. It erred safe and it was still a lie, and a
-        # signed lie about when a vehicle stops is worse than no signature.
         granted = self._deadman.feed(for_s=lease)
         stops_at = self._deadman.expires_at_monotonic
         if stops_at is None:
-            # A stop, an e-stop or a revoke landed on another thread between the
-            # feed and this read. The car is neutral, so the receipt says the
-            # lease is gone rather than quoting one that no longer exists. (The
-            # re-checks below usually turn this into an outright refusal; this
-            # keeps the telemetry honest even when they do not.)
             granted = 0.0
             lease_cut_by = "stopped"
 
-        # Re-check EVERYTHING that can withdraw permission, because the checks at
-        # the top of this method raced. An e-stop or a revocation arriving while
-        # the throttle was being written would otherwise have its neutral
-        # overwritten by this command, and the feed above would re-arm the lease
-        # — a car driving away from a pressed emergency stop, or driving on
-        # authority that was explicitly taken away.
-        #
-        # Checking again after the fact closes that window from this side, which
-        # is why neither e-stop nor revoke needs a lock and why neither can
-        # deadlock against a hardware write.
+        # Final post-feed check in case stop / e-stop / revoke landed between
+        # the hardware write and feeding the deadman.
         if self._estopped:
             self.drive_stop()
             raise RuntimeError("e-stop engaged while the command was being applied")
@@ -347,6 +375,25 @@ class RCCarActuator:
             raise EnvelopeError(
                 withdrawn or "the drive approval was replaced while the command was "
                              "being applied")
+        with self._stop_epoch_lock:
+            stopped_after_write = self._stop_epoch != epoch_before
+        if stopped_after_write:
+            self._deadman.expire_now()
+            return {
+                "throttle": 0.0,
+                "steering": 0.0,
+                "requested_throttle": float(throttle),
+                "throttle_capped": abs(clamp(throttle)) > self._max_throttle,
+                "lease_s": 0.0,
+                "requested_lease_s": requested_lease,
+                "lease_cut_by": "stopped",
+                "aborted_by_stop": True,
+                "blocking": False,
+                "stops_at_monotonic": None,
+                "stop_detect_within_s": self._deadman.tick_s,
+                "envelope_id": envelope.id,
+                "motion_remaining_s": round(envelope.remaining_s, 3),
+            }
 
         return {
             "throttle": applied_throttle,
@@ -379,6 +426,8 @@ class RCCarActuator:
 
     def drive_stop(self) -> dict:
         """Stop now. Always permitted, always safe to call."""
+        with self._stop_epoch_lock:
+            self._stop_epoch += 1
         self._deadman.expire_now()
         return {"stopped": True, "throttle": 0.0, "steering": 0.0}
 
@@ -393,6 +442,8 @@ class RCCarActuator:
         # reverse order would let that command's throttle land after this
         # neutral. Takes no lock, so it can never wait on the command path.
         self._estopped = True
+        with self._stop_epoch_lock:
+            self._stop_epoch += 1
         self._deadman.expire_now()
         return {"estopped": True}
 
@@ -484,6 +535,10 @@ class RCCarActuator:
     def shutdown(self) -> None:
         """Stop the watchdog and the vehicle."""
         self._deadman.shutdown()
+
+    def close(self) -> None:
+        """Alias for shutdown() matching the gateway actuator lifecycle."""
+        self.shutdown()
 
     # -- gateway entry point -----------------------------------------------
 

@@ -240,6 +240,32 @@ def test_hard_ceilings_apply_regardless_of_request():
     assert env.max_throttle == 1.0
 
 
+@pytest.mark.parametrize("field,bad_value", [
+    ("motion_budget_s", float("nan")),
+    ("motion_budget_s", float("inf")),
+    ("motion_budget_s", -5.0),
+    ("motion_budget_s", True),
+    ("window_s", float("nan")),
+    ("window_s", float("inf")),
+    ("window_s", -1.0),
+    ("window_s", False),
+    ("max_throttle", float("nan")),
+    ("max_throttle", float("inf")),
+    ("max_throttle", -0.2),
+    ("max_throttle", True),
+])
+def test_non_finite_or_invalid_envelope_bounds_are_refused(car, field, bad_value):
+    """NaN window_s must never create an unexpirable envelope, and NaN
+    max_throttle must never leak into signed receipts."""
+    actuator, _ = car
+    args = {"motion_budget_s": 10.0, "window_s": 60.0, "max_throttle": 0.5}
+    args[field] = bad_value
+    outcome = invoke(actuator, "drive.envelope.open", args)
+    assert outcome.success is False
+    assert outcome.outcome_kind == "denied"
+    assert actuator.read_state()["envelope"] is None
+
+
 # --------------------------------------------------------------------------- #
 # Expiry, revocation, ceilings
 # --------------------------------------------------------------------------- #

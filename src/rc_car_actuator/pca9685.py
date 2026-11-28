@@ -153,6 +153,9 @@ class PCA9685Drive:
         self._address = address
         self._ch = channels or DriveChannels(throttle=Channel(0), steering=Channel(1))
         self._lock = threading.Lock()
+        #: Serialises configuration verification and reconfiguration across
+        #: `set_drive()` and `reachable()` without holding a lock during sleeps.
+        self._reconfig_lock = threading.Lock()
 
         if self._ch.throttle.index == self._ch.steering.index:
             # Worth refusing rather than tolerating: one channel driving both an
@@ -179,32 +182,46 @@ class PCA9685Drive:
         # bus error — so the only thing the old behaviour prevented was FINDING
         # OUT. Actuation still fails closed; only observability changed.
         self._ready = False
+        #: Until when the ESC is still arming after the chip last came up
+        #: (monotonic seconds). See `set_drive`.
+        self._arming_until = 0.0
         self._bring_up()
 
-    def _bring_up(self) -> bool:
+    def _bring_up(self, *, hold_arming: bool = True) -> bool:
         """Configure, centre and arm. True if the chip answered.
 
         Retried on demand rather than once at startup, so plugging the pack back
         in recovers the drive without restarting the service.
+
+        `hold_arming=False` is for the command path: it records how long the ESC
+        still needs neutral and leaves the waiting to `set_drive`, which waits on
+        the stop event rather than sleeping through it.
         """
-        try:
-            self._configure()
-            # Before anything can be commanded, so nothing drives through an
-            # uncentred channel.
-            self.neutral()
-        except OSError as exc:
-            self._ready = False
-            logger.error("PCA9685 at 0x%02x is not answering (%s) — the drive "
-                         "layer is present but unusable until it returns; on "
-                         "this vehicle that usually means the RC pack is off",
-                         self._address, exc)
-            return False
-        # Hold that neutral long enough for an ESC to arm. Only when the chip
-        # has just come up, so it never delays a command or a stop.
-        if not self._ready and self._ch.arm_delay_s > 0:
-            time.sleep(self._ch.arm_delay_s)
-            logger.info("ESC arming: held neutral for %.2fs", self._ch.arm_delay_s)
-        self._ready = True
+        need_sleep = 0.0
+        with self._reconfig_lock:
+            was_ready = self._ready
+            try:
+                self._configure()
+                # Before anything can be commanded, so nothing drives through an
+                # uncentred channel.
+                self.neutral()
+            except OSError as exc:
+                self._ready = False
+                logger.error("PCA9685 at 0x%02x is not answering (%s) — the drive "
+                             "layer is present but unusable until it returns; on "
+                             "this vehicle that usually means the RC pack is off",
+                             self._address, exc)
+                return False
+            # Hold that neutral long enough for an ESC to arm. Only when the chip
+            # has just come up, so it never delays a command or a stop.
+            if not was_ready and self._ch.arm_delay_s > 0:
+                self._arming_until = time.monotonic() + self._ch.arm_delay_s
+                if hold_arming:
+                    need_sleep = self._ch.arm_delay_s
+            self._ready = True
+        if need_sleep > 0:
+            time.sleep(need_sleep)
+            logger.info("ESC arming: held neutral for %.2fs", need_sleep)
         return True
 
     # -- setup ---------------------------------------------------------------
@@ -263,40 +280,89 @@ class PCA9685Drive:
 
     # -- the DriveHardware contract -----------------------------------------
 
-    def set_drive(self, throttle: float, steering: float) -> None:
-        # NEVER COMMAND A CHIP THAT WAS NEVER CONFIGURED.
-        #
-        # Present on the bus is not the same as ready. Out of reset the PCA9685
-        # runs at 200 Hz, which a servo reads as a permanent full-travel
-        # command, and writing a perfectly correct pulse WIDTH into a frame that
-        # short produces full lock rather than the angle asked for. Letting
-        # construction survive an absent chip opened exactly this hole — the
-        # chip can now come back mid-session, answering writes while still
-        # unconfigured — and this package's own test caught it.
-        if not self._ready and not self._bring_up():
-            raise OSError(
-                f"PCA9685 at 0x{self._address:02x} is not configured and did "
-                f"not answer; refusing to command an unconfigured chip")
+    def _ensure_configured(self, *, hold_arming: bool) -> str | None:
+        """Verify chip configuration and reconfigure atomically if lost.
+
+        Returns None when configured and ready, or an error description when
+        reconfiguration failed.
+        """
+        need_sleep = 0.0
+        with self._reconfig_lock:
+            if not self._ready:
+                try:
+                    self._configure()
+                    self.neutral()
+                except OSError as exc:
+                    self._ready = False
+                    return (
+                        f"PCA9685 at 0x{self._address:02x} is not configured and did "
+                        f"not answer ({exc}); refusing to command an unconfigured chip"
+                    )
+                if self._ch.arm_delay_s > 0:
+                    self._arming_until = time.monotonic() + self._ch.arm_delay_s
+                    if hold_arming:
+                        need_sleep = self._ch.arm_delay_s
+                self._ready = True
+            else:
+                lost = self._lost_configuration()
+                if lost is not None:
+                    logger.warning(
+                        "PCA9685 at 0x%02x lost its configuration (%s), most "
+                        "likely a power cycle; reconfiguring before driving",
+                        self._address, lost,
+                    )
+                    self._ready = False
+                    try:
+                        self._configure()
+                        self.neutral()
+                    except OSError as exc:
+                        self._ready = False
+                        return (
+                            f"PCA9685 at 0x{self._address:02x} lost its configuration "
+                            f"({lost}) and could not be reconfigured ({exc}); refusing to drive"
+                        )
+                    if self._ch.arm_delay_s > 0:
+                        self._arming_until = time.monotonic() + self._ch.arm_delay_s
+                        if hold_arming:
+                            need_sleep = self._ch.arm_delay_s
+                    self._ready = True
+        if need_sleep > 0:
+            time.sleep(need_sleep)
+            logger.info("ESC arming: held neutral for %.2fs", need_sleep)
+        return None
+
+    def set_drive(self, throttle: float, steering: float) -> bool:
+        """Write steering then throttle. Returns True if applied, False if
+        aborted by a concurrent stop during the ESC arming hold or reverse
+        handshake (in which case the wheels stayed neutral and the caller MUST
+        NOT extend the deadman lease or emit a motion receipt).
+        """
+        # NEVER COMMAND A CHIP THAT WAS NEVER CONFIGURED OR LOST ITS CONFIG (OpenCastor#947).
+        err = self._ensure_configured(hold_arming=False)
+        if err is not None:
+            raise OSError(err)
         # A new drive command means driving is intended again, so any stop that
         # aborted a previous arming sequence stops suppressing this one.
         self._stop_requested.clear()
+        # AN ESC THAT HAS JUST COME BACK IS STILL ARMING, AND A STOP CUTS THAT SHORT.
+        remaining = self._arming_until - time.monotonic()
+        if remaining > 0:
+            if self._stop_requested.wait(timeout=remaining):
+                self._last_throttle = 0.0
+                return False
+            logger.info("ESC arming: held neutral for %.2fs", self._ch.arm_delay_s)
         if self._needs_reverse_arming(throttle):
             if self._arm_reverse(throttle):
                 # A STOP ARRIVED DURING THE HANDSHAKE, SO DO NOT DRIVE.
-                #
-                # Caught by this package's own test. Abandoning the handshake
-                # was not enough: control fell through to the throttle write
-                # below and the car pulled away AFTER a stop — which is the one
-                # outcome nothing in this package is allowed to produce. The
-                # wheels are already neutral; the stop put them there.
                 self._last_throttle = 0.0
-                return
+                return False
         with self._lock:
             self._write_channel(self._ch.steering, steering)
             # Throttle LAST on the way up, so a failure partway through leaves
             # the car not-moving rather than moving-and-unsteerable.
             self._write_channel(self._ch.throttle, throttle)
         self._last_throttle = clamp(throttle)
+        return True
 
     def _needs_reverse_arming(self, throttle: float) -> bool:
         """Only on the forward→reverse transition, and only if configured."""
@@ -388,6 +454,25 @@ class PCA9685Drive:
     def _read(self, register: int) -> int:
         return self._bus.read_byte_data(self._address, register)
 
+    def _lost_configuration(self) -> str | None:
+        """Why the chip no longer holds what `_configure` wrote, or None.
+
+        Reads the chip, not `_ready`. A power-on reset puts PRESCALE back to its
+        default and sets SLEEP, so either one differing means every pulse width
+        written from here on would land at the wrong scale, or not at all.
+        Raises OSError if the chip does not answer.
+        """
+        expected = self.prescale(self._ch.frame_hz, self._ch.oscillator_hz)
+        actual = self._read(_PRESCALE)
+        if actual != expected:
+            return f"PRESCALE is {actual}, configured {expected}"
+        mode1 = self._read(_MODE1)
+        if mode1 & _MODE1_SLEEP:
+            return "MODE1 SLEEP is set"
+        if not (mode1 & _MODE1_AI):
+            return "MODE1 AI (auto-increment) is cleared"
+        return None
+
     def reachable(self) -> str | None:
         """None if the chip answers, else why it does not.
 
@@ -409,13 +494,14 @@ class PCA9685Drive:
         except Exception as exc:  # noqa: BLE001 - any bus error means absent
             self._ready = False
             return f"{type(exc).__name__}: {exc}"
-        # The chip is answering but was never configured — it came back after
-        # being away, so bring it up rather than reporting a healthy chip that
-        # is still running at whatever frame rate its reset left it at. 200 Hz
-        # out of a reset is a permanent full-travel command to a servo.
-        if not self._ready and not self._bring_up():
-            return "present but could not be configured"
-        return None
+        # Synchronised with `set_drive()` via `_reconfig_lock` so concurrent
+        # telemetry polling never races reconfiguration or clobbers a command.
+        try:
+            err = self._ensure_configured(hold_arming=True)
+        except Exception as exc:  # noqa: BLE001 - any bus error means absent
+            self._ready = False
+            return f"{type(exc).__name__}: {exc}"
+        return err
 
 
 def open_smbus_drive(address: int = 0x40, i2c_bus: int = 1,

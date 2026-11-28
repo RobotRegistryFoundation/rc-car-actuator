@@ -257,7 +257,7 @@ class TestShutdownNeutral:
 
             class D:
                 def set_drive(self, t, s): pass
-                def neutral(self): print("NEUTRAL", flush=True)
+                def neutral(self): os.write(1, b"NEUTRAL\\n")
 
             install_shutdown_neutral(D())
             print("READY", flush=True)
