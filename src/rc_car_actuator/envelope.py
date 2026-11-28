@@ -33,6 +33,7 @@ budget depend on network chattiness rather than on how far the car went.
 """
 from __future__ import annotations
 
+import math
 import threading
 import time
 import uuid
@@ -56,12 +57,29 @@ class DriveEnvelope:
     removed from the stop path for exactly this reason.
     """
 
+    @staticmethod
+    def _validate_finite_non_negative(name: str, value: float) -> float:
+        if isinstance(value, bool):
+            raise EnvelopeError(f"{name} must be a finite number, not bool ({value!r})")
+        try:
+            f = float(value)
+        except (TypeError, ValueError) as exc:
+            raise EnvelopeError(f"{name} must be a finite number, got {value!r}") from exc
+        if not math.isfinite(f):
+            raise EnvelopeError(f"{name} must be finite, got {value!r}")
+        if f < 0.0:
+            raise EnvelopeError(f"{name} must be >= 0, got {value!r}")
+        return f
+
     def __init__(self, motion_budget_s: float, window_s: float,
                  max_throttle: float, approved_by: str = "") -> None:
+        budget = self._validate_finite_non_negative("motion_budget_s", motion_budget_s)
+        window = self._validate_finite_non_negative("window_s", window_s)
+        throttle_cap = self._validate_finite_non_negative("max_throttle", max_throttle)
         self.id = f"env-{uuid.uuid4().hex[:12]}"
-        self.motion_budget_s = min(abs(float(motion_budget_s)), MAX_MOTION_BUDGET_S)
-        self.window_s = min(abs(float(window_s)), MAX_WINDOW_S)
-        self.max_throttle = min(abs(float(max_throttle)), 1.0)
+        self.motion_budget_s = min(budget, MAX_MOTION_BUDGET_S)
+        self.window_s = min(window, MAX_WINDOW_S)
+        self.max_throttle = min(throttle_cap, 1.0)
         self.approved_by = approved_by
 
         self.opened_at = time.monotonic()

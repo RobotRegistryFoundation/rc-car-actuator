@@ -602,3 +602,144 @@ def test_reachable_reports_and_repairs_a_power_cycled_chip(bus, drive):
     assert drive.reachable() is None
     assert bus.registers[_PRESCALE] == PCA9685Drive.prescale(DEFAULT_FRAME_HZ)
     assert not bus.registers[_MODE1] & 0x10
+
+
+def test_stop_during_re_arm_hold_never_bills_envelope_or_rearms_deadman(bus):
+    """End-to-end through RCCarActuator: if `drive.stop` aborts `set_drive()`
+    during the re-arm hold, the actuator must NOT bill the envelope, must NOT
+    re-arm the deadman, and must return an honest stopped receipt."""
+    import threading
+    import time as _t
+    from pathlib import Path
+    from rc_car_actuator.actuator import RCCarActuator
+
+    drive = PCA9685Drive(bus, channels=ARMING)
+    actuator = RCCarActuator(hardware=drive, lease_timeout_s=0.3)
+    try:
+        actuator.envelope_open(motion_budget_s=10.0, window_s=60.0, max_throttle=0.5)
+        _power_cycle(bus)
+
+        result_holder: list = []
+
+        def run_drive():
+            res = actuator.execute(
+                envelope={
+                    "tool_name": "drive.set",
+                    "tool_args": {"throttle": 0.3, "steering": 0.0, "duration_s": 2.0},
+                    "scope": "CONTROL",
+                },
+                manifest_path=Path("/tmp/unused.md"),
+                tier="actuate",
+                config={},
+            )
+            result_holder.append(res)
+
+        t = threading.Thread(target=run_drive, daemon=True)
+        t.start()
+        _t.sleep(0.1)
+        actuator.drive_stop()
+        t.join(timeout=2.0)
+
+        assert len(result_holder) == 1
+        outcome = result_holder[0]
+        assert outcome.success is True
+        assert outcome.telemetry["throttle"] == 0.0
+        assert outcome.telemetry["lease_s"] == 0.0
+        assert outcome.telemetry["lease_cut_by"] == "stopped"
+        assert outcome.telemetry["aborted_by_stop"] is True
+        assert outcome.telemetry["stops_at_monotonic"] is None
+        assert actuator.read_state()["lease_alive"] is False
+        assert actuator.read_state()["envelope"]["motion_spent_s"] == pytest.approx(0.0, abs=0.01)
+        assert bus.pulse_us(0) == pytest.approx(1500, abs=3)
+    finally:
+        actuator.shutdown()
+
+
+def test_stop_during_reverse_handshake_never_rearms_deadman(bus):
+    """Same invariant for `_arm_reverse()`: an aborted reverse handshake must
+    not re-arm the deadman or claim throttle was applied."""
+    import threading
+    import time as _t
+    from pathlib import Path
+    from rc_car_actuator.actuator import RCCarActuator
+
+    ch = DriveChannels(
+        arm_delay_s=0,
+        throttle=Channel(0),
+        steering=Channel(1),
+        esc_reverse_arming=True,
+        esc_arm_neutral_ms=500,
+    )
+    drive = PCA9685Drive(bus, channels=ch)
+    actuator = RCCarActuator(hardware=drive, lease_timeout_s=0.3)
+    try:
+        actuator.envelope_open(motion_budget_s=10.0, window_s=60.0, max_throttle=0.5)
+        drive.set_drive(0.3, 0.0)
+
+        result_holder: list = []
+
+        def run_reverse():
+            res = actuator.execute(
+                envelope={
+                    "tool_name": "drive.set",
+                    "tool_args": {"throttle": -0.3, "steering": 0.0, "duration_s": 2.0},
+                    "scope": "CONTROL",
+                },
+                manifest_path=Path("/tmp/unused.md"),
+                tier="actuate",
+                config={},
+            )
+            result_holder.append(res)
+
+        t = threading.Thread(target=run_reverse, daemon=True)
+        t.start()
+        _t.sleep(0.08)
+        actuator.drive_stop()
+        t.join(timeout=2.0)
+
+        assert len(result_holder) == 1
+        outcome = result_holder[0]
+        assert outcome.telemetry["throttle"] == 0.0
+        assert outcome.telemetry["lease_s"] == 0.0
+        assert outcome.telemetry["lease_cut_by"] == "stopped"
+        assert actuator.read_state()["lease_alive"] is False
+        assert bus.pulse_us(0) == pytest.approx(1500, abs=3)
+    finally:
+        actuator.shutdown()
+
+
+def test_concurrent_reachable_and_set_drive_reconfigure_cleanly(bus):
+    """`reachable()` and `set_drive()` racing after a power cycle must
+    synchronise through `_reconfig_lock` without double-reconfiguring."""
+    import threading
+
+    drive = PCA9685Drive(bus, channels=NO_ARMING)
+    _power_cycle(bus)
+    bus.writes.clear()
+
+    barrier = threading.Barrier(2)
+    errors: list[Exception] = []
+
+    def do_reachable():
+        try:
+            barrier.wait()
+            assert drive.reachable() is None
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def do_drive():
+        try:
+            barrier.wait()
+            assert drive.set_drive(0.25, 0.0) is True
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=do_reachable), threading.Thread(target=do_drive)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=2.0)
+
+    assert not errors
+    prescale_writes = [w for w in bus.writes if w[1] == _PRESCALE]
+    assert len(prescale_writes) == 1, f"expected single reconfigure, saw {len(prescale_writes)}"
